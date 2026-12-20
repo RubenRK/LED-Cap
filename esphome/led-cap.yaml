@@ -1,16 +1,17 @@
 # LED-Cap as an ESPHome device (ESP32-C3 SuperMini). Same module, same wiring as WIRING.md.
 #
 # How it behaves
-#   Power toggle on, or a click while asleep: starts the long time straight away.
-#   Click: long -> mid -> short -> off. Each click jumps down to the next time.
-#   The three red LEDs count down with the time left: 3 lit above the mid time,
-#   2 lit above the short time, 1 lit for the last stretch. The top one fades as its
-#   stretch runs out, down to "Red LED floor", then goes dark. The pink LEDs do the same
-#   with the charge, down to "Pink LED floor".
-#   Hold the button 10 s: radio on (pink LEDs blink three times) or off (one blink).
+#   Power toggle on, or a click while asleep: starts a full session, three stages.
+#   "Stage time" sets the minutes per stage (1 to 15, so a session is 3 to 45 minutes).
+#   Click: 3 stages -> 2 -> 1 -> back to 3. The button never switches off; the toggle does.
+#   When the time runs out the strip goes dark and the C3 sleeps until the next click.
+#   The three red LEDs show the stages left. The top one fades as its stage runs out,
+#   down to "Red LED floor", then goes dark. The pink LEDs do the same with the charge,
+#   down to "Pink LED floor".
+#   Hold the button 5 s: radio on (pink LEDs blink three times) or off (one blink).
+#   While you hold, the pink LEDs fill up one per second so you can see it counting.
 #   The radio is OFF at power-up unless "Radio on at power-up" is switched on in Home Assistant.
-#   Times, brightness and the low-battery cutoff are set in Home Assistant and kept in flash,
-#   so the cap uses them with the radio off.
+#   Settings are made in Home Assistant and kept in flash, so the cap uses them with the radio off.
 #
 # STATUS SUN 2026-12-20: compiles with ESPHome 2026.12.1 (818 kB). NOT run on hardware.
 
@@ -81,7 +82,7 @@ deep_sleep:
       pullup: true
 
 globals:
-  - id: mode                       # 3 = long, 2 = mid, 1 = short, 0 = off
+  - id: mode                       # stages left: 3, 2 or 1. 0 = off
     type: int
     initial_value: '0'
   - id: remaining                  # seconds left
@@ -122,36 +123,12 @@ light:
 # ---------- settings, shown in Home Assistant ----------
 number:
   - platform: template
-    id: t_long
-    name: Long time
+    id: stage_min
+    name: Stage time
     icon: mdi:timer
     unit_of_measurement: min
     min_value: 1
-    max_value: 30
-    step: 1
-    initial_value: 30
-    optimistic: true
-    restore_value: true
-    entity_category: config
-  - platform: template
-    id: t_mid
-    name: Mid time
-    icon: mdi:timer
-    unit_of_measurement: min
-    min_value: 1
-    max_value: 30
-    step: 1
-    initial_value: 20
-    optimistic: true
-    restore_value: true
-    entity_category: config
-  - platform: template
-    id: t_short
-    name: Short time
-    icon: mdi:timer
-    unit_of_measurement: min
-    min_value: 1
-    max_value: 30
+    max_value: 15
     step: 1
     initial_value: 10
     optimistic: true
@@ -284,24 +261,25 @@ binary_sensor:
       - delayed_on: 30ms
     on_click:
       min_length: 30ms
-      max_length: 1500ms
+      max_length: 1000ms
       then:
         - if:
             condition:
               lambda: 'return millis() > 2500 && id(mode) > 0;'   # the wake-up click itself does not count
             then:
-              - lambda: 'id(mode) -= 1;'
-              - if:
-                  condition:
-                    lambda: 'return id(mode) == 0;'
-                  then:
-                    - script.execute: go_sleep
-                  else:
-                    - script.execute: start_mode
+              - lambda: 'id(mode) = id(mode) <= 1 ? 3 : id(mode) - 1;'   # 3 -> 2 -> 1 -> 3, never off
+              - script.execute: start_mode
     on_press:
       - script.execute: hold_watch
     on_release:
       - script.stop: hold_watch
+      - if:
+          condition:
+            not:
+              script.is_running: blink_pink
+          then:
+            - lambda: 'id(led_override) = false;'
+            - script.execute: leds_apply
 
 interval:
   - interval: 1s
@@ -311,7 +289,8 @@ interval:
           id(remaining) -= 1;
           if (id(remaining) <= 0) { id(mode) = 0; id(go_sleep).execute(); return; }
           // the red LEDs follow the time left
-          int level = id(remaining) > id(t_mid).state * 60.0f ? 3 : id(remaining) > id(t_short).state * 60.0f ? 2 : 1;
+          float stage = id(stage_min).state * 60.0f;
+          int level = id(remaining) > 2.0f * stage ? 3 : id(remaining) > stage ? 2 : 1;
           id(mode) = level;
           id(leds_apply).execute();
 
@@ -320,8 +299,7 @@ script:
     mode: restart
     then:
       - lambda: |-
-          float mins = id(mode) == 3 ? id(t_long).state : id(mode) == 2 ? id(t_mid).state : id(t_short).state;
-          id(remaining) = (int) (mins * 60.0f);
+          id(remaining) = (int) (id(mode) * id(stage_min).state * 60.0f);
       - script.execute: leds_apply
       - light.turn_on:
           id: strip
@@ -342,12 +320,10 @@ script:
           float d[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};   // 0 = dark, 1 = full, between = fading
 
           if (id(mode) > 0 && !id(led_override)) {
-            // red: time left in the current stretch
+            // red: time left in the current stage
             int L = id(mode);
-            float t_s = id(t_short).state * 60.0f, t_m = id(t_mid).state * 60.0f, t_l = id(t_long).state * 60.0f;
-            float lo = L == 3 ? t_m : L == 2 ? t_s : 0.0f;
-            float hi = L == 3 ? t_l : L == 2 ? t_m : t_s;
-            float f = hi > lo ? (id(remaining) - lo) / (hi - lo) : 1.0f;
+            float stage = id(stage_min).state * 60.0f;
+            float f = stage > 0.0f ? (id(remaining) - (L - 1) * stage) / stage : 1.0f;
             if (f < 0.0f) f = 0.0f;
             if (f > 1.0f) f = 1.0f;
             float rf = id(red_floor).state / 100.0f;
@@ -436,10 +412,20 @@ script:
             - delay: 150ms
       - script.execute: go_sleep
 
-  - id: hold_watch                 # 10 s hold toggles the radio
+  - id: hold_watch                 # 5 s hold toggles the radio; the pink row fills while you hold
     mode: restart
     then:
-      - delay: 10s
+      - delay: 1s
+      - lambda: 'id(led_override) = true;'
+      - script.execute: leds_apply
+      - output.turn_on: pink_25
+      - delay: 1s
+      - output.turn_on: pink_50
+      - delay: 1s
+      - output.turn_on: pink_75
+      - delay: 1s
+      - output.turn_on: pink_100
+      - delay: 1s
       - if:
           condition:
             wifi.enabled:
