@@ -2,7 +2,9 @@
 #
 # How it behaves
 #   Power toggle on, or a click while asleep: starts the long time straight away.
-#   Click: long -> mid -> short -> off. The timer starts over on each click.
+#   Click: long -> mid -> short -> off. Each click jumps down to the next time.
+#   The three red LEDs count down with the time left: 3 lit above the mid time,
+#   2 lit above the short time, 1 lit for the last stretch.
 #   Hold the button 10 s: radio on (pink LEDs blink three times) or off (one blink).
 #   The radio is OFF at power-up unless "Radio on at power-up" is switched on in Home Assistant.
 #   Times, brightness and the low-battery cutoff are set in Home Assistant and kept in flash,
@@ -270,7 +272,10 @@ interval:
       - lambda: |-
           if (id(mode) == 0) return;
           id(remaining) -= 1;
-          if (id(remaining) <= 0) { id(mode) = 0; id(go_sleep).execute(); }
+          if (id(remaining) <= 0) { id(mode) = 0; id(go_sleep).execute(); return; }
+          // the red LEDs follow the time left
+          int level = id(remaining) > id(t_mid).state * 60.0f ? 3 : id(remaining) > id(t_short).state * 60.0f ? 2 : 1;
+          if (level != id(mode)) { id(mode) = level; id(show_level).execute(); }
 
 script:
   - id: start_mode
@@ -279,13 +284,18 @@ script:
       - lambda: |-
           float mins = id(mode) == 3 ? id(t_long).state : id(mode) == 2 ? id(t_mid).state : id(t_short).state;
           id(remaining) = (int) (mins * 60.0f);
-          id(red_10).turn_on();
-          if (id(mode) >= 2) id(red_20).turn_on(); else id(red_20).turn_off();
-          if (id(mode) >= 3) id(red_30).turn_on(); else id(red_30).turn_off();
+      - script.execute: show_level
       - light.turn_on:
           id: strip
           brightness: !lambda 'return id(bright).state / 100.0f;'
       - component.update: vbat
+
+  - id: show_level                 # red LEDs: one per step of time left
+    then:
+      - lambda: |-
+          id(red_10).turn_on();
+          if (id(mode) >= 2) id(red_20).turn_on(); else id(red_20).turn_off();
+          if (id(mode) >= 3) id(red_30).turn_on(); else id(red_30).turn_off();
 
   - id: leds_off
     then:
