@@ -1,4 +1,4 @@
-// redcap_timer_v3.ino  (ESP32-C3 SuperMini, arduino-esp32 core 3.x)
+// main.cpp, timer sketch v3  (ESP32-C3 SuperMini, pioarduino, arduino-esp32 core 3.x)
 // v3, SUN 2026-12-20: matches the module as Ruben built it. All seven LEDs hang on 3V3 and are
 // switched on the low side (pin LOW = lit). No external pull-up on the button.
 // Power toggle on = 30 min straight away. Button click: 30 -> 20 -> 10 -> off (and wakes it again).

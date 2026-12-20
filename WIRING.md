@@ -1,6 +1,6 @@
 # Wiring, as built (20 December 2026)
 
-Board: ESP32-C3 SuperMini. Sketch: `redcap_timer_v3/redcap_timer_v3.ino` (arduino-esp32 core 3.x).
+Board: ESP32-C3 SuperMini. Code: `src/main.cpp`, a pioarduino project (written for arduino-esp32 core 3.x).
 
 | Function | Pin | Wiring |
 |---|---|---|
