@@ -1,12 +1,17 @@
 # LED-Cap as an ESPHome device (ESP32-C3 SuperMini). Same module, same wiring as WIRING.md.
 #
 # How it behaves
-#   Power toggle on, or a click while asleep: starts the long time straight away.
-#   Click: long -> mid -> short -> off. The timer starts over on each click.
-#   Hold the button 10 s: radio on (pink LEDs blink three times) or off (one blink).
+#   Power toggle on, or a click while asleep: starts a full session, three stages.
+#   "Stage time" sets the minutes per stage (1 to 15, so a session is 3 to 45 minutes).
+#   Click: 3 stages -> 2 -> 1 -> back to 3. The button never switches off; the toggle does.
+#   When the time runs out the strip goes dark and the C3 sleeps until the next click.
+#   The three red LEDs show the stages left. The top one fades as its stage runs out,
+#   down to "Red LED floor", then goes dark. The pink LEDs do the same with the charge,
+#   down to "Pink LED floor".
+#   Hold the button 5 s: radio on (pink LEDs blink three times) or off (one blink).
+#   While you hold, the pink LEDs fill up one per second so you can see it counting.
 #   The radio is OFF at power-up unless "Radio on at power-up" is switched on in Home Assistant.
-#   Times, brightness and the low-battery cutoff are set in Home Assistant and kept in flash,
-#   so the cap uses them with the radio off.
+#   Settings are made in Home Assistant and kept in flash, so the cap uses them with the radio off.
 #
 # STATUS SUN 2026-12-20: compiles with ESPHome 2026.12.1 (818 kB). NOT run on hardware.
 
@@ -17,6 +22,8 @@ substitutions:
 esphome:
   name: ${name}
   friendly_name: ${friendly}
+  includes:
+    - <driver/ledc.h>              # for the LED fade in leds_apply
   on_boot:
     priority: -100
     then:
@@ -75,7 +82,7 @@ deep_sleep:
       pullup: true
 
 globals:
-  - id: mode                       # 3 = long, 2 = mid, 1 = short, 0 = off
+  - id: mode                       # stages left: 3, 2 or 1. 0 = off
     type: int
     initial_value: '0'
   - id: remaining                  # seconds left
@@ -84,6 +91,12 @@ globals:
   - id: low_count
     type: int
     initial_value: '0'
+  - id: vsm                        # smoothed battery voltage, for the pink LEDs
+    type: float
+    initial_value: '0'
+  - id: led_override               # true while a blink routine owns the LEDs
+    type: bool
+    initial_value: 'false'
 
 # ---------- outputs ----------
 output:
@@ -110,36 +123,12 @@ light:
 # ---------- settings, shown in Home Assistant ----------
 number:
   - platform: template
-    id: t_long
-    name: Long time
+    id: stage_min
+    name: Stage time
     icon: mdi:timer
     unit_of_measurement: min
     min_value: 1
-    max_value: 30
-    step: 1
-    initial_value: 30
-    optimistic: true
-    restore_value: true
-    entity_category: config
-  - platform: template
-    id: t_mid
-    name: Mid time
-    icon: mdi:timer
-    unit_of_measurement: min
-    min_value: 1
-    max_value: 30
-    step: 1
-    initial_value: 20
-    optimistic: true
-    restore_value: true
-    entity_category: config
-  - platform: template
-    id: t_short
-    name: Short time
-    icon: mdi:timer
-    unit_of_measurement: min
-    min_value: 1
-    max_value: 30
+    max_value: 15
     step: 1
     initial_value: 10
     optimistic: true
@@ -178,6 +167,35 @@ number:
     restore_value: true
     entity_category: config
 
+  - platform: template
+    id: red_floor
+    name: Red LED floor
+    icon: mdi:led-on
+    unit_of_measurement: '%'
+    min_value: 0
+    max_value: 100
+    step: 5
+    initial_value: 20
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - script.execute: leds_apply
+  - platform: template
+    id: pink_floor
+    name: Pink LED floor
+    icon: mdi:led-on
+    unit_of_measurement: '%'
+    min_value: 0
+    max_value: 100
+    step: 5
+    initial_value: 20
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    on_value:
+      - script.execute: leds_apply
+
 switch:
   - platform: template
     id: radio_at_boot
@@ -211,10 +229,8 @@ sensor:
       - lambda: |-
           if (id(mode) == 0) return;
           if (x < 1.0f) { id(low_count) = 0; return; }   // no cell on the sense pin (bench, USB only)
-          id(pink_25).turn_on();
-          if (x >= 3.5f) id(pink_50).turn_on();  else id(pink_50).turn_off();
-          if (x >= 3.7f) id(pink_75).turn_on();  else id(pink_75).turn_off();
-          if (x >= 3.9f) id(pink_100).turn_on(); else id(pink_100).turn_off();
+          id(vsm) = id(vsm) <= 0.0f ? x : 0.7f * id(vsm) + 0.3f * x;
+          id(leds_apply).execute();
           id(low_count) = (x < id(cutoff).state) ? id(low_count) + 1 : 0;
           if (id(low_count) >= 2) id(low_battery).execute();   // two low readings, 10 s apart
   - platform: template
@@ -245,24 +261,25 @@ binary_sensor:
       - delayed_on: 30ms
     on_click:
       min_length: 30ms
-      max_length: 1500ms
+      max_length: 1000ms
       then:
         - if:
             condition:
               lambda: 'return millis() > 2500 && id(mode) > 0;'   # the wake-up click itself does not count
             then:
-              - lambda: 'id(mode) -= 1;'
-              - if:
-                  condition:
-                    lambda: 'return id(mode) == 0;'
-                  then:
-                    - script.execute: go_sleep
-                  else:
-                    - script.execute: start_mode
+              - lambda: 'id(mode) = id(mode) <= 1 ? 3 : id(mode) - 1;'   # 3 -> 2 -> 1 -> 3, never off
+              - script.execute: start_mode
     on_press:
       - script.execute: hold_watch
     on_release:
       - script.stop: hold_watch
+      - if:
+          condition:
+            not:
+              script.is_running: blink_pink
+          then:
+            - lambda: 'id(led_override) = false;'
+            - script.execute: leds_apply
 
 interval:
   - interval: 1s
@@ -270,35 +287,109 @@ interval:
       - lambda: |-
           if (id(mode) == 0) return;
           id(remaining) -= 1;
-          if (id(remaining) <= 0) { id(mode) = 0; id(go_sleep).execute(); }
+          if (id(remaining) <= 0) { id(mode) = 0; id(go_sleep).execute(); return; }
+          // the red LEDs follow the time left
+          float stage = id(stage_min).state * 60.0f;
+          int level = id(remaining) > 2.0f * stage ? 3 : id(remaining) > stage ? 2 : 1;
+          id(mode) = level;
+          id(leds_apply).execute();
 
 script:
   - id: start_mode
     mode: restart
     then:
       - lambda: |-
-          float mins = id(mode) == 3 ? id(t_long).state : id(mode) == 2 ? id(t_mid).state : id(t_short).state;
-          id(remaining) = (int) (mins * 60.0f);
-          id(red_10).turn_on();
-          if (id(mode) >= 2) id(red_20).turn_on(); else id(red_20).turn_off();
-          if (id(mode) >= 3) id(red_30).turn_on(); else id(red_30).turn_off();
+          id(remaining) = (int) (id(mode) * id(stage_min).state * 60.0f);
+      - script.execute: leds_apply
       - light.turn_on:
           id: strip
           brightness: !lambda 'return id(bright).state / 100.0f;'
       - component.update: vbat
 
-  - id: leds_off
+  # All seven indicator LEDs are set here and nowhere else (the blink routines borrow them
+  # through led_override). The C3 has six PWM channels and the strip uses one, so the two
+  # LEDs that are fading right now, one red and one pink, each get a channel; the rest are
+  # plain on or off. LEDs are active low.
+  - id: leds_apply
     then:
       - lambda: |-
-          id(red_10).turn_off();  id(red_20).turn_off();  id(red_30).turn_off();
-          id(pink_25).turn_off(); id(pink_50).turn_off(); id(pink_75).turn_off(); id(pink_100).turn_off();
+          static bool timer_ok = false;
+          static int on_fader[2] = {-1, -1};
+          static const int PINS[2][4] = {{5, 6, 7, -1}, {0, 1, 21, 20}};
+          static const int COUNT[2] = {3, 4};
+          float d[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};   // 0 = dark, 1 = full, between = fading
+
+          if (id(mode) > 0 && !id(led_override)) {
+            // red: time left in the current stage
+            int L = id(mode);
+            float stage = id(stage_min).state * 60.0f;
+            float f = stage > 0.0f ? (id(remaining) - (L - 1) * stage) / stage : 1.0f;
+            if (f < 0.0f) f = 0.0f;
+            if (f > 1.0f) f = 1.0f;
+            float rf = id(red_floor).state / 100.0f;
+            for (int i = 0; i < L - 1; i++) d[0][i] = 1.0f;
+            d[0][L - 1] = rf + (1.0f - rf) * f * f;
+            // pink: charge, from the smoothed cell voltage
+            float v = id(vsm);
+            if (v > 0.0f) {
+              const float edge[5] = {id(cutoff).state, 3.5f, 3.7f, 3.9f, 4.1f};
+              int top = 0;
+              for (int i = 1; i < 4; i++) if (v >= edge[i]) top = i;
+              float g = (v - edge[top]) / (edge[top + 1] - edge[top]);
+              if (g < 0.0f) g = 0.0f;
+              if (g > 1.0f) g = 1.0f;
+              float pf = id(pink_floor).state / 100.0f;
+              for (int i = 0; i < top; i++) d[1][i] = 1.0f;
+              d[1][top] = pf + (1.0f - pf) * g * g;
+            }
+          }
+
+          if (!timer_ok) {
+            ledc_timer_config_t t = {};
+            t.speed_mode = LEDC_LOW_SPEED_MODE;
+            t.duty_resolution = LEDC_TIMER_10_BIT;
+            t.timer_num = LEDC_TIMER_2;            // the strip is on timer 0
+            t.freq_hz = 500;
+            t.clk_cfg = LEDC_AUTO_CLK;
+            timer_ok = ledc_timer_config(&t) == ESP_OK;
+          }
+          for (int c = 0; c < 2; c++) {
+            ledc_channel_t ch = c == 0 ? LEDC_CHANNEL_4 : LEDC_CHANNEL_5;
+            int want = -1;
+            if (timer_ok)
+              for (int i = 0; i < COUNT[c]; i++) if (d[c][i] > 0.001f && d[c][i] < 0.999f) want = i;
+            if (on_fader[c] != -1 && on_fader[c] != want) {   // hand the old pin back as a plain output
+              ledc_stop(LEDC_LOW_SPEED_MODE, ch, 0);
+              gpio_set_direction((gpio_num_t) PINS[c][on_fader[c]], GPIO_MODE_OUTPUT);
+              on_fader[c] = -1;
+            }
+            for (int i = 0; i < COUNT[c]; i++)
+              if (i != want) gpio_set_level((gpio_num_t) PINS[c][i], d[c][i] >= 0.5f ? 0 : 1);
+            if (want != -1) {
+              uint32_t duty = (uint32_t) (d[c][want] * 1023.0f);
+              if (on_fader[c] != want) {
+                ledc_channel_config_t cc = {};
+                cc.gpio_num = PINS[c][want];
+                cc.speed_mode = LEDC_LOW_SPEED_MODE;
+                cc.channel = ch;
+                cc.timer_sel = LEDC_TIMER_2;
+                cc.duty = duty;
+                cc.hpoint = 0;
+                cc.flags.output_invert = 1;        // duty = the lit part
+                if (ledc_channel_config(&cc) == ESP_OK) on_fader[c] = want;
+              } else {
+                ledc_set_duty(LEDC_LOW_SPEED_MODE, ch, duty);
+                ledc_update_duty(LEDC_LOW_SPEED_MODE, ch);
+              }
+            }
+          }
 
   - id: go_sleep
     mode: single
     then:
       - lambda: 'id(mode) = 0;'
       - light.turn_off: strip
-      - script.execute: leds_off
+      - script.execute: leds_apply
       - delay: 1200ms              # let the fade finish
       - wait_until:
           binary_sensor.is_off: btn
@@ -310,7 +401,8 @@ script:
     then:
       - lambda: 'id(mode) = 0;'
       - light.turn_off: strip
-      - script.execute: leds_off
+      - lambda: 'id(led_override) = true;'
+      - script.execute: leds_apply
       - repeat:
           count: 5
           then:
@@ -320,10 +412,20 @@ script:
             - delay: 150ms
       - script.execute: go_sleep
 
-  - id: hold_watch                 # 10 s hold toggles the radio
+  - id: hold_watch                 # 5 s hold toggles the radio; the pink row fills while you hold
     mode: restart
     then:
-      - delay: 10s
+      - delay: 1s
+      - lambda: 'id(led_override) = true;'
+      - script.execute: leds_apply
+      - output.turn_on: pink_25
+      - delay: 1s
+      - output.turn_on: pink_50
+      - delay: 1s
+      - output.turn_on: pink_75
+      - delay: 1s
+      - output.turn_on: pink_100
+      - delay: 1s
       - if:
           condition:
             wifi.enabled:
@@ -339,6 +441,8 @@ script:
     parameters:
       times: int
     then:
+      - lambda: 'id(led_override) = true;'
+      - script.execute: leds_apply
       - repeat:
           count: !lambda 'return times;'
           then:
@@ -346,4 +450,5 @@ script:
             - delay: 200ms
             - lambda: 'id(pink_25).turn_off(); id(pink_50).turn_off(); id(pink_75).turn_off(); id(pink_100).turn_off();'
             - delay: 200ms
-      - component.update: vbat     # puts the charge display back
+      - lambda: 'id(led_override) = false;'
+      - script.execute: leds_apply   # puts the time and charge display back
