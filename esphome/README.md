@@ -10,3 +10,9 @@
 
 What Home Assistant shows: long, mid and short time, brightness, low-battery cutoff,
 battery voltage, time left, Wi-Fi signal, and a switch-off button.
+
+## Version 2
+
+`led-cap-v2.yaml` is the firmware for the v2 module: one 30Q cell and four addressable LEDs under
+the brim. Wiring and bench test: `../WIRING-V2.md`. It is its own device (`kyper-lumen-v2`), so it
+does not touch the v1 cap. Besides the Wi-Fi secrets it needs `led_cap_v2_api_key`.
